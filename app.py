@@ -1,504 +1,352 @@
 """
-ANN Predictor - Streamlit app
------------------------------
-Serves the Keras Sequential model saved in your `ANN` file
-(10 inputs -> Dense(8, relu) -> Dense(10, relu) -> Dense(1, sigmoid)).
+ANN Predictor - Flask web app (deploy-ready for Render)
 
-Run locally :  streamlit run app.py
-Deploy      :  see render.yaml (Render.com)
+Loads the pickled Keras Sequential model (ANN.pkl) WITHOUT importing TensorFlow/Keras:
+  1. A restricted unpickler pulls out the embedded .keras archive (no arbitrary code runs).
+  2. The architecture (config.json) and weights (model.weights.h5) are read from it.
+  3. Inference is a plain NumPy forward pass  ->  tiny memory footprint, fast cold starts,
+     comfortably fits Render's free tier.
+
+>>> EDIT THE `FEATURES` LIST BELOW so it matches the 10 inputs your model was trained on,
+    in the SAME ORDER as the training columns.
 """
 
 import io
+import json
 import os
-import tempfile
+import pickle
 import zipfile
 
-import joblib
+import h5py
 import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
+from flask import Flask, jsonify, render_template_string, request
 
-# --------------------------------------------------------------------------
-# Page config
-# --------------------------------------------------------------------------
-st.set_page_config(
-    page_title="ANN Predictor",
-    page_icon="🧠",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# --------------------------------------------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------------------------------------------
+APP_TITLE = "ANN Predictor"
+APP_SUBTITLE = "Neural-network risk scoring in real time"
+POSITIVE_LABEL = "High Risk"        # shown when probability >= THRESHOLD
+NEGATIVE_LABEL = "Low Risk"         # shown when probability <  THRESHOLD
+THRESHOLD = float(os.environ.get("THRESHOLD", 0.5))
 
-# --------------------------------------------------------------------------
-# Colour themes  (pick one in the sidebar)
-# --------------------------------------------------------------------------
-THEMES = {
-    "Ocean Blue": dict(
-        bg="#F4F8FC", card="#FFFFFF", text="#0F2A43", muted="#5B7287",
-        primary="#1E6FD9", secondary="#00B3C7", good="#12B886", bad="#E8590C",
-        grad="linear-gradient(120deg,#0B3C8C 0%,#1E6FD9 55%,#00B3C7 100%)",
-        side="#0B2A52", side_text="#E6F0FF",
-    ),
-    "Royal Purple": dict(
-        bg="#F8F5FD", card="#FFFFFF", text="#2A1647", muted="#74638C",
-        primary="#7C3AED", secondary="#EC4899", good="#16A34A", bad="#DC2626",
-        grad="linear-gradient(120deg,#4C1D95 0%,#7C3AED 55%,#EC4899 100%)",
-        side="#2E1065", side_text="#F3E8FF",
-    ),
-    "Emerald Forest": dict(
-        bg="#F3FAF6", card="#FFFFFF", text="#0E3B2C", muted="#587A6B",
-        primary="#0F9D6B", secondary="#84CC16", good="#0F9D6B", bad="#D9480F",
-        grad="linear-gradient(120deg,#064E3B 0%,#0F9D6B 55%,#84CC16 100%)",
-        side="#063B2C", side_text="#E2F8EE",
-    ),
-    "Sunset Orange": dict(
-        bg="#FFF8F3", card="#FFFFFF", text="#4A1D0B", muted="#8C6A58",
-        primary="#F26B21", secondary="#F5B301", good="#2F9E44", bad="#C92A2A",
-        grad="linear-gradient(120deg,#B7380B 0%,#F26B21 55%,#F5B301 100%)",
-        side="#5A210A", side_text="#FFEDE0",
-    ),
-    "Midnight Dark": dict(
-        bg="#0E1117", card="#171C26", text="#E8EDF5", muted="#98A4B8",
-        primary="#4DA3FF", secondary="#B388FF", good="#3DDC97", bad="#FF6B6B",
-        grad="linear-gradient(120deg,#16213E 0%,#2A3F7A 55%,#6A4BC4 100%)",
-        side="#0A0D13", side_text="#DDE5F2",
-    ),
-}
+MODEL_PATH = os.environ.get("MODEL_PATH", "ANN.pkl")
+SCALER_PATH = os.environ.get("SCALER_PATH", "scaler.json")  # optional: {"mean": [...], "scale": [...]}
 
-# --------------------------------------------------------------------------
-# Feature setup
-# --------------------------------------------------------------------------
-# The saved model expects 10 numeric inputs. The preset below ASSUMES the common
-# "Customer Churn" feature order. Choose "Generic" in the sidebar if your data differs.
-CHURN_FEATURES = [
-    # name, kind, a, b, default, step, help
-    ("CreditScore", "int", 300, 900, 650, 1, "Customer credit score"),
-    ("Geography", "cat", ["France", "Germany", "Spain"], "France", None, None,
-     "Label-encoded alphabetically: France=0, Germany=1, Spain=2"),
-    ("Gender", "cat", ["Female", "Male"], "Female", None, None,
-     "Label-encoded: Female=0, Male=1"),
-    ("Age", "int", 18, 92, 40, 1, "Age in years"),
-    ("Tenure", "int", 0, 10, 5, 1, "Years with the company"),
-    ("Balance", "float", 0.0, 250000.0, 75000.0, 500.0, "Account balance"),
-    ("NumOfProducts", "int", 1, 4, 2, 1, "Number of products held"),
-    ("HasCrCard", "bin", None, None, "Yes", None, "Has a credit card?"),
-    ("IsActiveMember", "bin", None, None, "Yes", None, "Is an active member?"),
-    ("EstimatedSalary", "float", 0.0, 200000.0, 100000.0, 500.0, "Estimated yearly salary"),
+# Order MUST match the training columns. Currently set for a 10-feature
+# customer-churn style dataset (label-encoded categoricals). Change as needed.
+FEATURES = [
+    {"name": "CreditScore", "label": "Credit Score", "type": "number",
+     "min": 300, "max": 900, "step": 1, "default": 650},
+    {"name": "Geography", "label": "Geography", "type": "select", "default": 0,
+     "options": [("France", 0), ("Germany", 1), ("Spain", 2)]},
+    {"name": "Gender", "label": "Gender", "type": "select", "default": 1,
+     "options": [("Female", 0), ("Male", 1)]},
+    {"name": "Age", "label": "Age", "type": "number",
+     "min": 18, "max": 100, "step": 1, "default": 40},
+    {"name": "Tenure", "label": "Tenure (years)", "type": "number",
+     "min": 0, "max": 10, "step": 1, "default": 5},
+    {"name": "Balance", "label": "Account Balance", "type": "number",
+     "min": 0, "max": 300000, "step": 0.01, "default": 75000},
+    {"name": "NumOfProducts", "label": "Number of Products", "type": "number",
+     "min": 1, "max": 4, "step": 1, "default": 1},
+    {"name": "HasCrCard", "label": "Has Credit Card", "type": "select", "default": 1,
+     "options": [("No", 0), ("Yes", 1)]},
+    {"name": "IsActiveMember", "label": "Active Member", "type": "select", "default": 1,
+     "options": [("No", 0), ("Yes", 1)]},
+    {"name": "EstimatedSalary", "label": "Estimated Salary", "type": "number",
+     "min": 0, "max": 250000, "step": 0.01, "default": 100000},
 ]
-CHURN_NAMES = [f[0] for f in CHURN_FEATURES]
 
-# Approximate mean / std of the public Churn_Modelling dataset, used only when you pick
-# "Built-in" scaling. For exact results upload the scaler you trained with.
-CHURN_STATS = {
-    "CreditScore": (650.53, 96.65), "Geography": (0.746, 0.829),
-    "Gender": (0.546, 0.498), "Age": (38.92, 10.49), "Tenure": (5.01, 2.89),
-    "Balance": (76485.89, 62397.41), "NumOfProducts": (1.53, 0.58),
-    "HasCrCard": (0.7055, 0.456), "IsActiveMember": (0.515, 0.50),
-    "EstimatedSalary": (100090.24, 57510.49),
-}
+# --------------------------------------------------------------------------------------
+# MODEL LOADING (safe, NumPy-only)
+# --------------------------------------------------------------------------------------
+class _SafeUnpickler(pickle.Unpickler):
+    """Only allows the handful of objects a Keras pickle needs; never imports keras."""
 
-# --------------------------------------------------------------------------
-# Model loading (nothing is unpickled: the .keras archive inside `ANN` is extracted)
-# --------------------------------------------------------------------------
-MODEL_CANDIDATES = ["ANN_model.keras", "model.keras", "ANN", "model.h5"]
+    class _Stub:
+        def __init__(self, *args, **kwargs):
+            pass
 
-
-def _extract_keras_archive(raw: bytes) -> bytes:
-    """The `ANN` file is a pickle that wraps a .keras zip. Pull the zip out directly."""
-    start = raw.find(b"PK\x03\x04")
-    if start == -1:
-        raise ValueError("No Keras archive found inside the file.")
-    zf = zipfile.ZipFile(io.BytesIO(raw[start:]))
-    if "config.json" not in zf.namelist():
-        raise ValueError("Archive does not look like a Keras model.")
-    return raw[start:]
+    def find_class(self, module, name):
+        if (module, name) == ("_io", "BytesIO"):
+            return io.BytesIO
+        if (module, name) == ("builtins", "getattr"):
+            # keras pickles do getattr(Sequential, "_unpickle_model")(BytesIO) -> keep the BytesIO
+            return lambda obj, attr: (lambda *args: args[0] if args else None)
+        return self._Stub
 
 
-@st.cache_resource(show_spinner="Loading model…")
-def load_model_from_bytes(raw: bytes, filename: str):
-    import keras  # lazy import so the UI still renders if TensorFlow is missing
-
-    suffix = os.path.splitext(filename)[1].lower()
-    with tempfile.TemporaryDirectory() as tmp:
-        if suffix in (".h5", ".keras"):
-            path = os.path.join(tmp, "model" + suffix)
-            with open(path, "wb") as fh:
-                fh.write(raw)
-        else:  # extension-less "ANN" pickle wrapper
-            path = os.path.join(tmp, "model.keras")
-            with open(path, "wb") as fh:
-                fh.write(_extract_keras_archive(raw))
-        return keras.models.load_model(path, compile=False)
-
-
-def find_local_model():
-    here = os.path.dirname(os.path.abspath(__file__))
-    for name in MODEL_CANDIDATES:
-        p = os.path.join(here, name)
-        if os.path.isfile(p):
-            with open(p, "rb") as fh:
-                return fh.read(), name
-    return None, None
+def _activation(name):
+    name = (name or "linear").lower()
+    if name == "relu":
+        return lambda z: np.maximum(z, 0.0)
+    if name == "sigmoid":
+        return lambda z: 1.0 / (1.0 + np.exp(-np.clip(z, -60, 60)))
+    if name == "tanh":
+        return np.tanh
+    if name == "softmax":
+        def softmax(z):
+            e = np.exp(z - z.max(axis=-1, keepdims=True))
+            return e / e.sum(axis=-1, keepdims=True)
+        return softmax
+    if name == "linear":
+        return lambda z: z
+    raise ValueError(f"Unsupported activation: {name}")
 
 
-# --------------------------------------------------------------------------
-# Styling
-# --------------------------------------------------------------------------
-def inject_css(t: dict):
-    st.markdown(
-        f"""
+class NumpyANN:
+    def __init__(self, layers):
+        self.layers = layers  # list of (kernel, bias, activation_fn)
+        self.n_inputs = layers[0][0].shape[0]
+
+    def predict(self, x):
+        a = np.asarray(x, dtype=np.float32).reshape(1, -1)
+        for kernel, bias, act in self.layers:
+            a = act(a @ kernel + bias)
+        return a
+
+    @classmethod
+    def from_pickle(cls, path):
+        with open(path, "rb") as fh:
+            payload = _SafeUnpickler(fh).load()
+        buf = payload[0] if isinstance(payload, tuple) else payload
+        buf.seek(0)
+        with zipfile.ZipFile(buf) as zf:
+            config = json.loads(zf.read("config.json"))
+            weights = io.BytesIO(zf.read("model.weights.h5"))
+
+        dense_cfgs = [l["config"] for l in config["config"]["layers"]
+                      if l["class_name"] == "Dense"]
+        unsupported = [l["class_name"] for l in config["config"]["layers"]
+                       if l["class_name"] not in ("InputLayer", "Dense")]
+        if unsupported:
+            raise ValueError(f"Only Dense layers are supported, found: {unsupported}")
+
+        layers = []
+        with h5py.File(weights, "r") as h5:
+            for cfg in dense_cfgs:
+                vars_ = h5["layers"][cfg["name"]]["vars"]
+                kernel = np.array(vars_["0"], dtype=np.float32)
+                bias = np.array(vars_["1"], dtype=np.float32)
+                layers.append((kernel, bias, _activation(cfg.get("activation"))))
+        return cls(layers)
+
+
+def _load_scaler(n_inputs):
+    if not os.path.exists(SCALER_PATH):
+        return None
+    with open(SCALER_PATH) as fh:
+        s = json.load(fh)
+    mean = np.array(s["mean"], dtype=np.float32)
+    scale = np.array(s["scale"], dtype=np.float32)
+    if len(mean) != n_inputs or len(scale) != n_inputs:
+        raise ValueError("scaler.json length does not match the model's input size")
+    return mean, scale
+
+
+MODEL = NumpyANN.from_pickle(MODEL_PATH)
+SCALER = _load_scaler(MODEL.n_inputs)
+
+if len(FEATURES) != MODEL.n_inputs:
+    raise RuntimeError(
+        f"FEATURES has {len(FEATURES)} entries but the model expects {MODEL.n_inputs} inputs."
+    )
+
+# --------------------------------------------------------------------------------------
+# FLASK APP
+# --------------------------------------------------------------------------------------
+app = Flask(__name__)
+
+PAGE = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
-.stApp {{ background: {t['bg']}; color: {t['text']}; }}
-#MainMenu, footer {{ visibility: hidden; }}
-.block-container {{ padding-top: 1.4rem; max-width: 1250px; }}
-
-/* Sidebar */
-section[data-testid="stSidebar"] {{ background: {t['side']}; }}
-section[data-testid="stSidebar"] * {{ color: {t['side_text']} !important; }}
-
-/* Hero */
-.hero {{ background: {t['grad']}; border-radius: 22px; padding: 2.1rem 2.4rem; color: #fff;
-        box-shadow: 0 14px 34px rgba(0,0,0,.18); margin-bottom: 1.4rem; }}
-.hero h1 {{ margin: 0; font-size: 2.2rem; font-weight: 800; letter-spacing: -.5px; color:#fff; }}
-.hero p {{ margin: .45rem 0 0; opacity: .92; font-size: 1.02rem; color:#fff; }}
-.pill {{ display:inline-block; background: rgba(255,255,255,.18); border:1px solid rgba(255,255,255,.35);
-        padding: .22rem .75rem; border-radius: 999px; font-size: .78rem; margin: .8rem .4rem 0 0; color:#fff; }}
-
-/* Cards */
-.card {{ background: {t['card']}; border-radius: 18px; padding: 1.3rem 1.5rem;
-        box-shadow: 0 6px 22px rgba(20,30,60,.08); border: 1px solid rgba(128,128,128,.14); }}
-.card h3 {{ margin-top: 0; color: {t['text']}; }}
-.kpi {{ text-align:center; }}
-.kpi .v {{ font-size: 2rem; font-weight: 800; color: {t['primary']}; line-height: 1.1; }}
-.kpi .l {{ font-size: .8rem; color: {t['muted']}; text-transform: uppercase; letter-spacing: .08em; }}
-
-/* Verdict banner */
-.verdict {{ border-radius: 16px; padding: 1rem 1.3rem; font-weight: 700; font-size: 1.15rem; color:#fff; }}
-.verdict.good {{ background: linear-gradient(120deg,{t['good']},{t['secondary']}); }}
-.verdict.bad  {{ background: linear-gradient(120deg,{t['bad']},{t['secondary']}); }}
-.verdict small {{ display:block; font-weight:500; opacity:.92; font-size:.85rem; margin-top:.15rem; }}
-
-/* Tabs */
-.stTabs [data-baseweb="tab-list"] {{ gap: 8px; }}
-.stTabs [data-baseweb="tab"] {{ background: {t['card']}; border-radius: 12px 12px 0 0; padding: .6rem 1.2rem;
-        color: {t['muted']}; font-weight: 600; border: 1px solid rgba(128,128,128,.14); }}
-.stTabs [aria-selected="true"] {{ background: {t['primary']} !important; color: #fff !important; }}
-
-/* Buttons */
-.stButton > button, .stDownloadButton > button {{
-    background: {t['grad']}; color: #fff; border: 0; border-radius: 12px;
-    padding: .7rem 1.6rem; font-weight: 700; box-shadow: 0 6px 16px rgba(0,0,0,.18);
-    transition: transform .15s ease; width: 100%; }}
-.stButton > button:hover, .stDownloadButton > button:hover {{ transform: translateY(-2px); color:#fff; }}
-.stApp label, .stApp .stMarkdown p, .stApp li {{ color: {t['text']}; }}
-section[data-testid="stSidebar"] label, section[data-testid="stSidebar"] p,
-section[data-testid="stSidebar"] li {{ color: {t['side_text']} !important; }}
+  :root{
+    --navy:#0B1F3A; --navy-2:#12305A; --teal:#0EA5A4; --teal-d:#0B8584;
+    --bg:#F3F6FA; --card:#FFFFFF; --ink:#12263F; --muted:#64748B; --line:#E2E8F0;
+    --good:#16A34A; --warn:#D97706; --bad:#DC2626;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh}
+  header{background:linear-gradient(135deg,var(--navy) 0%,var(--navy-2) 100%);color:#fff;padding:44px 24px 96px}
+  .wrap{max-width:1080px;margin:0 auto}
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:22px}
+  .logo{width:40px;height:40px;border-radius:10px;background:var(--teal);display:grid;place-items:center}
+  .brand span{font-weight:600;letter-spacing:.3px;opacity:.9}
+  h1{font-size:34px;font-weight:700;letter-spacing:-.5px}
+  header p{margin-top:8px;color:#B8C7DC;font-size:16px}
+  main{max-width:1080px;margin:-64px auto 40px;padding:0 24px;display:grid;grid-template-columns:1.5fr 1fr;gap:24px}
+  .card{background:var(--card);border-radius:16px;box-shadow:0 10px 30px rgba(11,31,58,.08);border:1px solid var(--line)}
+  .form-card{padding:28px}
+  .card h2{font-size:18px;font-weight:600;margin-bottom:4px}
+  .card .sub{color:var(--muted);font-size:14px;margin-bottom:22px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  label{display:block;font-size:13px;font-weight:500;color:var(--muted);margin-bottom:6px}
+  input,select{width:100%;padding:11px 13px;border:1px solid var(--line);border-radius:10px;font:inherit;font-size:15px;color:var(--ink);background:#fff;transition:.15s}
+  input:focus,select:focus{outline:none;border-color:var(--teal);box-shadow:0 0 0 3px rgba(14,165,164,.18)}
+  .actions{display:flex;gap:12px;margin-top:26px}
+  button{font:inherit;font-weight:600;font-size:15px;border:0;border-radius:10px;padding:13px 22px;cursor:pointer;transition:.15s}
+  .primary{background:var(--teal);color:#fff;flex:1}
+  .primary:hover{background:var(--teal-d)}
+  .primary:disabled{opacity:.6;cursor:wait}
+  .ghost{background:#EEF2F7;color:var(--navy)}
+  .ghost:hover{background:#E1E8F1}
+  .result-card{padding:28px;display:flex;flex-direction:column;align-items:center;text-align:center;position:sticky;top:20px;align-self:start}
+  .gauge{position:relative;width:200px;height:200px;margin:8px 0 16px}
+  .gauge svg{transform:rotate(-90deg)}
+  .gauge .val{position:absolute;inset:0;display:grid;place-items:center}
+  .gauge .val b{font-size:38px;font-weight:700;letter-spacing:-1px}
+  .gauge .val small{display:block;font-size:12px;color:var(--muted);font-weight:500;margin-top:-4px}
+  .badge{display:inline-block;padding:7px 16px;border-radius:999px;font-weight:600;font-size:14px;background:#EEF2F7;color:var(--muted)}
+  .badge.good{background:#DCFCE7;color:var(--good)}
+  .badge.warn{background:#FEF3C7;color:var(--warn)}
+  .badge.bad{background:#FEE2E2;color:var(--bad)}
+  .hint{margin-top:16px;color:var(--muted);font-size:13px;line-height:1.5}
+  .err{margin-top:14px;color:var(--bad);font-size:13px;display:none}
+  footer{text-align:center;color:var(--muted);font-size:12px;padding:0 24px 32px}
+  @media(max-width:860px){main{grid-template-columns:1fr}.result-card{position:static}.grid{grid-template-columns:1fr}h1{font-size:28px}}
 </style>
-""",
-        unsafe_allow_html=True,
-    )
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">
+    <div class="logo"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><path d="M7 6l3.5 5M7 18l3.5-5M14 12h3"/></svg></div>
+    <span>Neural Network Studio</span>
+  </div>
+  <h1>{{ title }}</h1>
+  <p>{{ subtitle }}</p>
+</div></header>
+
+<main>
+  <section class="card form-card">
+    <h2>Input details</h2>
+    <p class="sub">Fill in the values below and run the model.</p>
+    <form id="f" autocomplete="off">
+      <div class="grid">
+      {% for f in features %}
+        <div>
+          <label for="{{ f.name }}">{{ f.label }}</label>
+          {% if f.type == 'select' %}
+          <select id="{{ f.name }}" name="{{ f.name }}">
+            {% for text, value in f.options %}
+            <option value="{{ value }}" {% if value == f.default %}selected{% endif %}>{{ text }}</option>
+            {% endfor %}
+          </select>
+          {% else %}
+          <input id="{{ f.name }}" name="{{ f.name }}" type="number" min="{{ f.min }}" max="{{ f.max }}" step="{{ f.step }}" value="{{ f.default }}" required>
+          {% endif %}
+        </div>
+      {% endfor %}
+      </div>
+      <div class="actions">
+        <button class="primary" id="go" type="submit">Run Prediction</button>
+        <button class="ghost" id="reset" type="button">Reset</button>
+      </div>
+      <div class="err" id="err"></div>
+    </form>
+  </section>
+
+  <aside class="card result-card">
+    <h2>Prediction</h2>
+    <p class="sub" style="margin-bottom:6px">Model output probability</p>
+    <div class="gauge">
+      <svg width="200" height="200" viewBox="0 0 200 200">
+        <circle cx="100" cy="100" r="84" fill="none" stroke="#E8EEF5" stroke-width="16"/>
+        <circle id="arc" cx="100" cy="100" r="84" fill="none" stroke="#94A3B8" stroke-width="16"
+                stroke-linecap="round" stroke-dasharray="527.8" stroke-dashoffset="527.8" style="transition:stroke-dashoffset .8s ease,stroke .3s"/>
+      </svg>
+      <div class="val"><div><b id="pct">--</b><small>probability</small></div></div>
+    </div>
+    <span class="badge" id="badge">Awaiting input</span>
+    <p class="hint" id="hint">Submit the form to see the model's prediction.</p>
+  </aside>
+</main>
+
+<footer>{{ title }} &middot; Powered by a Keras ANN &middot; Predictions are model estimates, not guarantees.</footer>
+
+<script>
+const form = document.getElementById('f'), go = document.getElementById('go'),
+      arc = document.getElementById('arc'), pct = document.getElementById('pct'),
+      badge = document.getElementById('badge'), hint = document.getElementById('hint'),
+      err = document.getElementById('err'), C = 527.8;
+const defaults = Object.fromEntries([...form.elements].filter(e=>e.name).map(e=>[e.name,e.value]));
+
+form.addEventListener('submit', async e => {
+  e.preventDefault(); err.style.display='none';
+  go.disabled = true; go.textContent = 'Predicting…';
+  const body = Object.fromEntries(new FormData(form).entries());
+  try {
+    const r = await fetch('/predict', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || 'Prediction failed');
+    const p = d.probability, colour = d.tone==='bad' ? '#DC2626' : d.tone==='warn' ? '#D97706' : '#16A34A';
+    arc.style.stroke = colour; arc.style.strokeDashoffset = C * (1 - p);
+    pct.textContent = (p*100).toFixed(1) + '%';
+    badge.textContent = d.label; badge.className = 'badge ' + d.tone;
+    hint.textContent = d.message;
+  } catch(ex){ err.textContent = ex.message; err.style.display='block'; }
+  go.disabled = false; go.textContent = 'Run Prediction';
+});
+
+document.getElementById('reset').addEventListener('click', () => {
+  for (const [k,v] of Object.entries(defaults)) form.elements[k].value = v;
+  arc.style.strokeDashoffset = C; arc.style.stroke = '#94A3B8';
+  pct.textContent = '--'; badge.textContent = 'Awaiting input'; badge.className = 'badge';
+  hint.textContent = "Submit the form to see the model's prediction."; err.style.display='none';
+});
+</script>
+</body>
+</html>
+"""
 
 
-def hero(model=None):
-    chips = ["Neural Network", "Keras", "Binary Classifier"]
-    if model is not None:
-        chips.append(f"{model.count_params():,} parameters")
-    pills = "".join(f'<span class="pill">{x}</span>' for x in chips)
-    st.markdown(
-        f"""<div class="hero"><h1>🧠 ANN Predictor</h1>
-        <p>Enter values, get an instant probability from your trained artificial neural network.</p>
-        {pills}</div>""",
-        unsafe_allow_html=True,
-    )
+@app.get("/")
+def index():
+    return render_template_string(PAGE, title=APP_TITLE, subtitle=APP_SUBTITLE, features=FEATURES)
 
 
-# --------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------
-def scale(X: np.ndarray, mode: str, names: list, scaler) -> np.ndarray:
-    if mode.startswith("Uploaded") and scaler is not None:
-        return np.asarray(scaler.transform(X), dtype="float32")
-    if mode.startswith("Built-in"):
-        mean = np.array([CHURN_STATS[n][0] for n in names])
-        std = np.array([CHURN_STATS[n][1] for n in names])
-        return ((X - mean) / std).astype("float32")
-    return X
+@app.get("/health")
+def health():
+    return jsonify(status="ok", inputs=MODEL.n_inputs, scaler_loaded=SCALER is not None)
 
 
-def gauge(prob: float, threshold: float, t: dict, pos_label: str):
-    fig = go.Figure(
-        go.Indicator(
-            mode="gauge+number",
-            value=prob * 100,
-            number={"suffix": "%", "font": {"size": 46, "color": t["text"]}},
-            title={"text": f"Probability of “{pos_label}”", "font": {"size": 15, "color": t["muted"]}},
-            gauge={
-                "axis": {"range": [0, 100], "tickcolor": t["muted"]},
-                "bar": {"color": t["primary"], "thickness": 0.28},
-                "bgcolor": "rgba(0,0,0,0)",
-                "steps": [
-                    {"range": [0, threshold * 100], "color": t["good"] + "55"},
-                    {"range": [threshold * 100, 100], "color": t["bad"] + "55"},
-                ],
-                "threshold": {"line": {"color": t["text"], "width": 4}, "thickness": 0.85,
-                              "value": threshold * 100},
-            },
-        )
-    )
-    fig.update_layout(height=290, margin=dict(l=20, r=20, t=60, b=10),
-                      paper_bgcolor="rgba(0,0,0,0)", font={"family": "Inter"})
-    return fig
+@app.post("/predict")
+def predict():
+    data = request.get_json(silent=True) or {}
+    values = []
+    for f in FEATURES:
+        raw = data.get(f["name"])
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return jsonify(error=f"Please enter a valid value for {f['label']}."), 400
+        if not np.isfinite(v):
+            return jsonify(error=f"{f['label']} must be a finite number."), 400
+        if f["type"] == "number" and not (f["min"] <= v <= f["max"]):
+            return jsonify(error=f"{f['label']} must be between {f['min']} and {f['max']}."), 400
+        values.append(v)
+
+    x = np.array(values, dtype=np.float32)
+    if SCALER is not None:
+        mean, scale = SCALER
+        x = (x - mean) / scale
+
+    prob = float(MODEL.predict(x)[0, 0])
+    positive = prob >= THRESHOLD
+    tone = ("bad" if prob >= 0.66 else "warn") if positive else "good"
+    label = POSITIVE_LABEL if positive else NEGATIVE_LABEL
+    message = (f"The model estimates a {prob * 100:.1f}% probability, "
+               f"which is {'above' if positive else 'below'} the {THRESHOLD:.2f} decision threshold.")
+    return jsonify(probability=prob, label=label, tone=tone, message=message)
 
 
-def architecture_figure(model, t: dict):
-    dense = [l for l in model.layers if hasattr(l, "units")]
-    sizes = [int(model.input_shape[-1])] + [int(l.units) for l in dense]
-    labels = ["Input"] + [
-        f"{l.name} · {getattr(l.activation, '__name__', 'linear')}" for l in dense
-    ]
-    fig = go.Figure()
-    shown = [min(n, 12) for n in sizes]
-    for i in range(len(sizes) - 1):
-        a, b = shown[i], shown[i + 1]
-        for p in range(a):
-            for q in range(b):
-                fig.add_trace(go.Scatter(
-                    x=[i, i + 1], y=[p - (a - 1) / 2, q - (b - 1) / 2], mode="lines",
-                    line=dict(color=t["muted"], width=0.6), opacity=0.25,
-                    hoverinfo="skip", showlegend=False))
-    xs, ys, cols = [], [], []
-    for i, n in enumerate(shown):
-        colour = t["secondary"] if i == 0 else (t["bad"] if i == len(shown) - 1 else t["primary"])
-        for j in range(n):
-            xs.append(i)
-            ys.append(j - (n - 1) / 2)
-            cols.append(colour)
-    fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers",
-                             marker=dict(size=18, color=cols, line=dict(color=t["card"], width=2)),
-                             hoverinfo="skip", showlegend=False))
-    for i, (n, lab) in enumerate(zip(sizes, labels)):
-        fig.add_annotation(x=i, y=-7.2, text=f"<b>{lab}</b><br>{n} units", showarrow=False,
-                           font=dict(size=12, color=t["text"]))
-    fig.update_layout(height=470, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      margin=dict(l=10, r=10, t=10, b=10),
-                      xaxis=dict(visible=False, range=[-0.5, len(sizes) - 0.5]),
-                      yaxis=dict(visible=False, range=[-8.5, 7]))
-    return fig
-
-
-# --------------------------------------------------------------------------
-# Sidebar
-# --------------------------------------------------------------------------
-with st.sidebar:
-    st.markdown("## ⚙️ Settings")
-    theme_name = st.selectbox("🎨 Colour theme", list(THEMES.keys()))
-    theme = THEMES[theme_name]
-
-    st.markdown("---")
-    st.markdown("### 📦 Model")
-    raw, fname = find_local_model()
-    uploaded_model = st.file_uploader("Upload model (ANN / .keras / .h5)", type=None)
-    if uploaded_model is not None:
-        raw, fname = uploaded_model.getvalue(), uploaded_model.name
-    elif fname:
-        st.caption(f"Using `{fname}` from the app folder.")
-
-    st.markdown("---")
-    st.markdown("### 🧾 Inputs")
-    preset = st.radio("Feature layout", ["Customer Churn (10 features)", "Generic (10 numbers)"])
-    pos_label = st.text_input("Label for class 1", "Positive")
-    neg_label = st.text_input("Label for class 0", "Negative")
-    threshold = st.slider("Decision threshold", 0.05, 0.95, 0.50, 0.01)
-
-    st.markdown("---")
-    st.markdown("### 📏 Scaling")
-    options = ["None (raw values)", "Uploaded scaler"]
-    if preset.startswith("Customer"):
-        options.insert(0, "Built-in (approx. churn stats)")
-    scale_mode = st.radio("How was your training data scaled?", options)
-    scaler = None
-    if scale_mode.startswith("Uploaded"):
-        sc_file = st.file_uploader("scaler.pkl / .joblib (StandardScaler etc.)", type=["pkl", "joblib"])
-        if sc_file is not None:
-            try:
-                scaler = joblib.load(sc_file)  # only upload scaler files you created yourself
-            except Exception as e:
-                st.error(f"Could not read scaler: {e}")
-        st.caption("Only upload scaler files you trust – they are Python pickles.")
-
-inject_css(theme)
-
-# --------------------------------------------------------------------------
-# Load model
-# --------------------------------------------------------------------------
-model, load_error = None, None
-if raw is None:
-    load_error = ("No model found. Place `ANN_model.keras` (or the original `ANN` file) "
-                  "next to `app.py`, or upload it from the sidebar.")
-else:
-    try:
-        model = load_model_from_bytes(raw, fname)
-    except Exception as e:
-        load_error = f"Could not load the model: {e}"
-
-hero(model)
-
-if model is None:
-    st.error(load_error)
-    st.stop()
-
-n_inputs = int(model.input_shape[-1])
-use_churn = preset.startswith("Customer") and n_inputs == len(CHURN_FEATURES)
-if preset.startswith("Customer") and not use_churn:
-    st.warning(f"This model expects {n_inputs} inputs, so the generic layout is shown instead.")
-
-# --------------------------------------------------------------------------
-# Tabs
-# --------------------------------------------------------------------------
-tab_predict, tab_batch, tab_model, tab_help = st.tabs(
-    ["🎯 Predict", "📂 Batch (CSV)", "🏗️ Model insights", "ℹ️ Help"]
-)
-feature_names = CHURN_NAMES if use_churn else [f"Feature {i + 1}" for i in range(n_inputs)]
-if not use_churn and scale_mode.startswith("Built-in"):
-    scale_mode = "None (raw values)"
-
-# ---------------- Predict ----------------
-with tab_predict:
-    left, right = st.columns([1.15, 1], gap="large")
-
-    with left:
-        st.markdown('<div class="card"><h3>Enter values</h3>', unsafe_allow_html=True)
-        values = []
-        c1, c2 = st.columns(2)
-        if use_churn:
-            for idx, (name, kind, a, b, default, step, help_) in enumerate(CHURN_FEATURES):
-                with (c1 if idx % 2 == 0 else c2):
-                    if kind == "int":
-                        v = st.number_input(name, int(a), int(b), int(default), int(step), help=help_)
-                    elif kind == "float":
-                        v = st.number_input(name, float(a), float(b), float(default), float(step), help=help_)
-                    elif kind == "cat":
-                        choice = st.selectbox(name, a, index=a.index(b), help=help_)
-                        v = a.index(choice)
-                    else:  # yes/no
-                        v = 1 if st.selectbox(name, ["Yes", "No"], help=help_) == "Yes" else 0
-                values.append(float(v))
-        else:
-            for i in range(n_inputs):
-                with (c1 if i % 2 == 0 else c2):
-                    values.append(float(st.number_input(f"Feature {i + 1}", value=0.0, format="%.4f")))
-        run = st.button("🚀 Predict now")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    with right:
-        if run:
-            X = scale(np.array([values], dtype="float32"), scale_mode, feature_names, scaler)
-            prob = float(model.predict(X, verbose=0).ravel()[0])
-            is_pos = prob >= threshold
-            label = pos_label if is_pos else neg_label
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.plotly_chart(gauge(prob, threshold, theme, pos_label), use_container_width=True)
-            st.markdown(
-                f'<div class="verdict {"bad" if is_pos else "good"}">Prediction: {label}'
-                f"<small>Model probability {prob:.1%} · threshold {threshold:.0%}</small></div>",
-                unsafe_allow_html=True,
-            )
-            k1, k2, k3 = st.columns(3)
-            k1.markdown(f'<div class="kpi" style="margin-top:1rem"><div class="v">{prob:.1%}</div>'
-                        f'<div class="l">{pos_label}</div></div>', unsafe_allow_html=True)
-            k2.markdown(f'<div class="kpi" style="margin-top:1rem"><div class="v">{1 - prob:.1%}</div>'
-                        f'<div class="l">{neg_label}</div></div>', unsafe_allow_html=True)
-            k3.markdown(f'<div class="kpi" style="margin-top:1rem"><div class="v">{abs(prob - threshold) * 100:.0f}</div>'
-                        f'<div class="l">pts from threshold</div></div>', unsafe_allow_html=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-        else:
-            st.markdown(
-                '<div class="card" style="text-align:center;padding:3.2rem 1.5rem">'
-                '<div style="font-size:3rem">🎯</div><h3>Your result appears here</h3>'
-                f'<p style="color:{theme["muted"]}">Fill in the form and press <b>Predict now</b>.</p></div>',
-                unsafe_allow_html=True,
-            )
-
-# ---------------- Batch ----------------
-with tab_batch:
-    st.markdown('<div class="card"><h3>Predict from a CSV file</h3>', unsafe_allow_html=True)
-    st.caption("Columns, in this order: " + ", ".join(feature_names))
-    st.caption("Values must already be numeric (encode categories the same way as in training).")
-    up = st.file_uploader("Upload CSV", type=["csv"], key="batch")
-    if up is not None:
-        df = pd.read_csv(up)
-        if set(feature_names).issubset(df.columns):
-            feats = df[feature_names]
-        else:
-            feats = df.iloc[:, :n_inputs]
-        if feats.shape[1] != n_inputs:
-            st.error(f"Need {n_inputs} numeric columns, found {feats.shape[1]}.")
-        else:
-            try:
-                Xb = scale(feats.to_numpy(dtype="float32"), scale_mode, feature_names, scaler)
-                p = model.predict(Xb, verbose=0).ravel()
-                out = df.copy()
-                out["probability"] = p.round(4)
-                out["prediction"] = np.where(p >= threshold, pos_label, neg_label)
-                m1, m2, m3 = st.columns(3)
-                m1.markdown(f'<div class="kpi"><div class="v">{len(out):,}</div><div class="l">rows</div></div>',
-                            unsafe_allow_html=True)
-                m2.markdown(f'<div class="kpi"><div class="v">{int((p >= threshold).sum()):,}</div>'
-                            f'<div class="l">{pos_label}</div></div>', unsafe_allow_html=True)
-                m3.markdown(f'<div class="kpi"><div class="v">{p.mean():.1%}</div>'
-                            f'<div class="l">avg probability</div></div>', unsafe_allow_html=True)
-                st.dataframe(out, use_container_width=True, height=320)
-                hist = go.Figure(go.Histogram(x=p, nbinsx=25, marker_color=theme["primary"]))
-                hist.update_layout(height=260, margin=dict(l=10, r=10, t=40, b=10),
-                                   title="Probability distribution", paper_bgcolor="rgba(0,0,0,0)",
-                                   plot_bgcolor="rgba(0,0,0,0)", font=dict(color=theme["text"]))
-                st.plotly_chart(hist, use_container_width=True)
-                st.download_button("⬇️ Download predictions", out.to_csv(index=False).encode(),
-                                   "predictions.csv", "text/csv")
-            except Exception as e:
-                st.error(f"Could not score this file: {e}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# ---------------- Model insights ----------------
-with tab_model:
-    a, b = st.columns([1.5, 1], gap="large")
-    with a:
-        st.markdown('<div class="card"><h3>Network architecture</h3>', unsafe_allow_html=True)
-        st.plotly_chart(architecture_figure(model, theme), use_container_width=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-    with b:
-        st.markdown('<div class="card"><h3>Layers</h3>', unsafe_allow_html=True)
-        rows = [
-            {
-                "Layer": l.name,
-                "Units": getattr(l, "units", "-"),
-                "Activation": getattr(getattr(l, "activation", None), "__name__", "-"),
-                "Params": l.count_params(),
-            }
-            for l in model.layers
-        ]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-        st.markdown(f"**Total parameters:** {model.count_params():,}")
-        st.markdown(f"**Input shape:** {model.input_shape} · **Output shape:** {model.output_shape}")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-# ---------------- Help ----------------
-with tab_help:
-    st.markdown(
-        """<div class="card"><h3>How this app works</h3>
-<ol>
-<li>The model file is loaded safely (the Keras archive is extracted; nothing is unpickled).</li>
-<li>Your inputs are scaled the same way as during training, then fed to the network.</li>
-<li>The final sigmoid neuron outputs a probability between 0 and 1; the decision threshold turns it into a class.</li>
-</ol>
-<h3>Important</h3>
-<ul>
-<li>Use the <b>same feature order and encoding</b> as in training.</li>
-<li>If you scaled your data (e.g. <code>StandardScaler</code>), upload that scaler or results will be off.
-Save it in your notebook with <code>joblib.dump(sc, "scaler.pkl")</code>.</li>
-<li>"Built-in" scaling is only an approximation based on the public churn dataset.</li>
-</ul></div>""",
-        unsafe_allow_html=True,
-    )
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
