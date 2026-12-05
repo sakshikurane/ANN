@@ -1,9 +1,4 @@
 flask
-tensorflow
-keras
-numpy
-pandas
-plotly
-scikit-learn
-joblib
 gunicorn
+numpy
+h5py
