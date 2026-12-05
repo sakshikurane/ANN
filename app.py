@@ -30,8 +30,30 @@ POSITIVE_LABEL = "High Risk"        # shown when probability >= THRESHOLD
 NEGATIVE_LABEL = "Low Risk"         # shown when probability <  THRESHOLD
 THRESHOLD = float(os.environ.get("THRESHOLD", 0.5))
 
-MODEL_PATH = os.environ.get("MODEL_PATH", "ANN.pkl")
-SCALER_PATH = os.environ.get("SCALER_PATH", "scaler.json")  # optional: {"mean": [...], "scale": [...]}
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SCALER_PATH = os.environ.get("SCALER_PATH", os.path.join(BASE_DIR, "scaler.json"))  # optional
+
+
+def _find_model():
+    """Use MODEL_PATH if set; else ANN.pkl; else any .pkl / ANN* file next to app.py."""
+    env = os.environ.get("MODEL_PATH")
+    if env:
+        return env
+    for name in ("ANN.pkl", "ANN__1_.pkl", "ANN__1_"):
+        p = os.path.join(BASE_DIR, name)
+        if os.path.isfile(p):
+            return p
+    for fn in sorted(os.listdir(BASE_DIR)):
+        if fn.lower().endswith((".pkl", ".pickle")) or fn.upper().startswith("ANN"):
+            p = os.path.join(BASE_DIR, fn)
+            if os.path.isfile(p) and not fn.endswith(".py"):
+                return p
+    raise FileNotFoundError(
+        f"Model file not found in {BASE_DIR}. Upload your pickle (e.g. ANN.pkl) next to app.py. "
+        f"Files here: {os.listdir(BASE_DIR)}")
+
+
+MODEL_PATH = _find_model()
 
 # Order MUST match the training columns. Currently set for a 10-feature
 # customer-churn style dataset (label-encoded categoricals). Change as needed.
