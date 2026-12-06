@@ -36,6 +36,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # --------------------------------------------------------------------------------------
 # EDIT THIS SECTION to match the data your model was trained on
 # --------------------------------------------------------------------------------------
+# "mean"/"std" are the values used for scaling (see SCALE_INPUTS). They are typical values
+# for that dataset - replace them with scaler.mean_ and scaler.scale_ from your notebook.
 # The pickle does not store feature names, so these are assumed to be the 10 columns of
 # the common "Churn Modelling" dataset. Change names, order, ranges and encodings so they
 # match your training data EXACTLY (the order below is the order the model receives).
@@ -47,28 +49,33 @@ NEGATIVE_LABEL = "Likely to stay"            # model output <  THRESHOLD
 POSITIVE_COLOR = "#e11d48"
 NEGATIVE_COLOR = "#0d9488"
 THRESHOLD = 0.5
+# Most notebooks standardise the inputs before training: x_scaled = (x - mean) / std.
+# True  -> the app applies that using the "mean" and "std" listed for each feature below.
+# False -> the raw numbers go straight into the model.
+# (A scaler.pkl placed next to app.py overrides this.)
+SCALE_INPUTS = True
 CONFETTI_ON = "negative"                 # confetti for: "negative", "positive", "both" or "none"
 
 FEATURES = [
-    {"key": "CreditScore", "label": "Credit score", "type": "number",
+    {"key": "CreditScore", "mean": 650.53, "std": 96.65, "label": "Credit score", "type": "number",
      "min": 300, "max": 900, "step": 1, "default": 650, "hint": "300 to 900"},
-    {"key": "Geography", "label": "Country", "type": "select",
+    {"key": "Geography", "mean": 0.7463, "std": 0.8271, "label": "Country", "type": "select",
      "options": [["France", 0], ["Germany", 1], ["Spain", 2]], "default": 0},
-    {"key": "Gender", "label": "Gender", "type": "select",
+    {"key": "Gender", "mean": 0.5457, "std": 0.4979, "label": "Gender", "type": "select",
      "options": [["Female", 0], ["Male", 1]], "default": 0},
-    {"key": "Age", "label": "Age", "type": "number",
+    {"key": "Age", "mean": 38.92, "std": 10.487, "label": "Age", "type": "number",
      "min": 18, "max": 100, "step": 1, "default": 40, "hint": "Years"},
-    {"key": "Tenure", "label": "Tenure", "type": "number",
+    {"key": "Tenure", "mean": 5.0128, "std": 2.8921, "label": "Tenure", "type": "number",
      "min": 0, "max": 10, "step": 1, "default": 5, "hint": "Years with the bank"},
-    {"key": "Balance", "label": "Account balance", "type": "number",
+    {"key": "Balance", "mean": 76485.89, "std": 62394.0, "label": "Account balance", "type": "number",
      "min": 0, "max": 300000, "step": 0.01, "default": 60000, "hint": "Currency units"},
-    {"key": "NumOfProducts", "label": "Number of products", "type": "number",
+    {"key": "NumOfProducts", "mean": 1.5302, "std": 0.5817, "label": "Number of products", "type": "number",
      "min": 1, "max": 4, "step": 1, "default": 2, "hint": "1 to 4"},
-    {"key": "HasCrCard", "label": "Has credit card", "type": "select",
+    {"key": "HasCrCard", "mean": 0.7055, "std": 0.4558, "label": "Has credit card", "type": "select",
      "options": [["No", 0], ["Yes", 1]], "default": 1},
-    {"key": "IsActiveMember", "label": "Active member", "type": "select",
+    {"key": "IsActiveMember", "mean": 0.5151, "std": 0.4998, "label": "Active member", "type": "select",
      "options": [["No", 0], ["Yes", 1]], "default": 1},
-    {"key": "EstimatedSalary", "label": "Estimated salary", "type": "number",
+    {"key": "EstimatedSalary", "mean": 100090.24, "std": 57507.0, "label": "Estimated salary", "type": "number",
      "min": 0, "max": 300000, "step": 0.01, "default": 100000, "hint": "Per year"},
 ]
 # --------------------------------------------------------------------------------------
@@ -183,6 +190,10 @@ class Model:
         x = np.asarray([row], dtype=np.float32)
         if self.scaler is not None:
             x = np.asarray(self.scaler.transform(x), dtype=np.float32)
+        elif SCALE_INPUTS and all("mean" in f and "std" in f for f in FEATURES):
+            mean = np.array([f["mean"] for f in FEATURES], dtype=np.float32)
+            std = np.array([f["std"] for f in FEATURES], dtype=np.float32)
+            x = (x - mean) / std
         for kernel, bias, activation in self.layers:
             x = x @ kernel
             if bias is not None:
